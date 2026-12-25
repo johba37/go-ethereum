@@ -352,6 +352,15 @@ func (c *ecrecover8151) RequiredGas(input []byte) uint64 {
 }
 
 func (c *ecrecover8151) runWithState(stateDB StateDB, input, recovered []byte, gas GasBudget, logger *tracing.Hooks) ([]byte, GasBudget, error) {
+	// EIPs#13032 (head ec981307): a vouch input is answered from the vouch storage alone, with no account access.
+	var words [ecRecoverInputLength]byte
+	copy(words[:], input)
+	if account, ok := vouchInput(words[:]); ok {
+		if stateDB.GetVouchState(account, common.Hash(words[:32])) == (common.Hash{}) {
+			return nil, gas, nil
+		}
+		return common.LeftPadBytes(account[:], 32), gas, nil
+	}
 	if len(recovered) == 0 {
 		return nil, gas, nil
 	}
@@ -377,16 +386,17 @@ func (c *ecrecover8151) runWithState(stateDB StateDB, input, recovered []byte, g
 
 	code := stateDB.GetCode(addr)
 	if len(code) != 0 && !types.IsEIP7702Delegation(code) {
-		// EIP-8565: hash the same four words used for recovery (right-padded
-		// with zeros if shorter, trailing bytes ignored) and check vouch storage.
-		var words [ecRecoverInputLength]byte
-		copy(words[:], input)
-		key := crypto.Keccak256Hash(words[:])
-		if stateDB.GetVouchState(addr, key) == (common.Hash{}) {
-			return nil, gas, nil
-		}
+		// A vouch does not make ecRecover accept a signature.
+		return nil, gas, nil
 	}
 	return recovered, gas, nil
+}
+
+// vouchInput reads (hash, v = 27, r = 0, s = account).
+func vouchInput(words []byte) (common.Address, bool) {
+	account := common.Address(words[108:128])
+	ok := new(big.Int).SetBytes(words[32:64]).Cmp(big.NewInt(27)) == 0 && !bitutil.TestBytes(words[64:108]) && account != (common.Address{})
+	return account, ok
 }
 
 func (c *ecrecover) RequiredGas(input []byte) uint64 {

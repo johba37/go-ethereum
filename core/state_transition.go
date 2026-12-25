@@ -1571,7 +1571,8 @@ func (st *stateTransition) applyFrames(precompiles []common.Address) error {
 		hasBatchFlag := frame.Flags&types.AtomicBatchFlag != 0
 
 		if st.prefixLen != 0 {
-			if frame.Mode != types.ModeProof && frame.Mode != types.ModeVerify {
+			// The pool has checked that a DEFAULT frame is a deploy frame.
+			if frame.Mode == types.ModeSender {
 				return fmt.Errorf("%w: non-validation frame in prefix", ErrFrameTxInvalidExecution)
 			}
 		} else {
@@ -1622,6 +1623,9 @@ func (st *stateTransition) applyFrames(precompiles []common.Address) error {
 			// invalidates the whole transaction.
 			if frame.Mode == types.ModeVerify {
 				return fmt.Errorf("%w: VERIFY frame failed", ErrFrameTxInvalidExecution)
+			}
+			if st.prefixLen != 0 {
+				return fmt.Errorf("%w: deploy frame failed: %w", ErrFrameTxInvalidExecution, vmerr)
 			}
 		} else {
 			// EIP-7851 delegations commit per frame, subject to batch rollback.
@@ -1770,57 +1774,27 @@ func frameReceipt(frame *types.Frame, leftover vm.GasBudget, err error) types.Fr
 
 var defaultAccountDelegation = types.AddressToEIP7851Delegation(params.DefaultAccountAddress)
 
-// defaultKeySlot returns one of the consecutive storage words of the account
-// key. The base is 256-slot aligned (ERC-7201).
+// defaultKeySlot is only used by existing tests.
 func defaultKeySlot(i int) common.Hash {
 	slot := params.DefaultAccountKeySlot
 	slot[common.HashLength-1] += byte(i)
 	return slot
 }
 
-// requireAccountKey authenticates an empty or keyed default account. Charge
-// each SLOAD before reading it so an unaffordable slot isn't recorded in the BAL.
-func (st *stateTransition) requireAccountKey(fc *vm.FrameContext, target common.Address, keyed bool, budget *vm.GasBudget) error {
+// requireFullKey is authorizes_transaction of EIPs#13025.
+func (st *stateTransition) requireFullKey(fc *vm.FrameContext, target common.Address, keyed bool, auth []byte, budget *vm.GasBudget) error {
 	if !keyed {
 		key := common.BytesToHash(target[:])
-		if fc.ProvesKey(params.Secp256k1VerifierAddress, key[:]) {
+		if len(auth) == 0 && fc.ProvesKey(params.Secp256k1VerifierAddress, key[:]) {
 			return nil
 		}
 		return vm.ErrExecutionReverted
 	}
-	var data [3 * common.HashLength]byte
-	load := func(i int) bool {
-		slot := defaultKeySlot(i)
-		_, warm := st.state.SlotInAccessList(target, slot)
-		cost := params.WarmStorageAccessAmsterdam
-		if !warm {
-			cost = params.ColdStorageAccessAmsterdam
-		}
-		if !budget.ChargeExecutionOnly(cost) {
-			return false
-		}
-		if !warm {
-			st.state.AddSlotToAccessList(target, slot)
-		}
-		word := st.state.GetState(target, slot)
-		copy(data[i*common.HashLength:], word[:])
-		return true
+	ok, err := st.evm.FullKeySignedTransaction(target, auth, budget)
+	if err == nil && !ok {
+		err = vm.ErrExecutionReverted
 	}
-	if !load(0) || !load(1) {
-		return vm.ErrOutOfGas
-	}
-	k := int(data[common.AddressLength])
-	if k < params.FrameTxClaimFieldMin || k > params.FrameTxClaimFieldMax {
-		return vm.ErrExecutionReverted
-	}
-	const prefix = common.AddressLength + 1
-	if prefix+k > 2*common.HashLength && !load(2) {
-		return vm.ErrOutOfGas
-	}
-	if !fc.ProvesKey(common.Address(data[:common.AddressLength]), data[prefix:prefix+k]) {
-		return vm.ErrExecutionReverted
-	}
-	return nil
+	return err
 }
 
 // runDefaultFrame dispatches only top-level, non-proof frames. Message calls
@@ -1829,62 +1803,51 @@ func (st *stateTransition) runDefaultFrame(fc *vm.FrameContext, frame *types.Fra
 	data := frame.Data
 	if frame.Mode == types.ModeVerify {
 		scope := frame.Flags & types.ApproveScopeMask
-		if scope == types.ApproveNone || len(data) != 0 {
+		if scope == types.ApproveNone || (len(data) != 0 && !keyed) {
 			return vm.ErrExecutionReverted
 		}
-		if err := st.requireAccountKey(fc, target, keyed, budget); err != nil {
+		if err := st.requireFullKey(fc, target, keyed, data, budget); err != nil {
 			return err
 		}
 		return st.evm.FrameApprove(budget, scope)
 	}
-	if frame.Mode != types.ModeSender || target != fc.Sender || len(data) == 0 {
+	if frame.Mode != types.ModeSender || target != fc.Sender || len(data) == 0 || data[0] > params.FrameTxVouchSelector {
+		if keyed {
+			_, err := st.evm.DefaultAccountCall(target, data, budget, false)
+			return err
+		}
 		return nil
 	}
 	switch data[0] {
 	case params.FrameTxSetDelegateSelector:
-		if len(data) != params.FrameTxSetDelegateDataLength {
+		if len(data) < params.FrameTxSetDelegateDataLength {
 			return vm.ErrExecutionReverted
 		}
-		delegate := common.Address(data[1:])
-		if delegate == (common.Address{}) || delegate == params.DefaultAccountAddress {
+		delegate, auth := common.Address(data[1:21]), data[21:]
+		if delegate == (common.Address{}) {
 			return vm.ErrExecutionReverted
 		}
-		if err := st.requireAccountKey(fc, target, keyed, budget); err != nil {
-			return err
+		if delegate == params.DefaultAccountAddress {
+			if keyed {
+				return vm.ErrExecutionReverted
+			}
+			if ok, err := st.evm.FullKeySignedTransaction(target, auth, budget); err != nil {
+				return err
+			} else if !ok {
+				return vm.ErrExecutionReverted
+			}
+			if ok, err := st.evm.OnlyKey(target, budget); err != nil {
+				return err
+			} else if !ok {
+				return vm.ErrExecutionReverted
+			}
+		} else if len(auth) != 0 {
+			return vm.ErrExecutionReverted
 		}
 		return st.writeDefaultDelegation(target, delegate, keyed, budget)
-	case params.FrameTxSetKeySelector:
-		const prefix = 1 + common.AddressLength
-		if len(data) < prefix+params.FrameTxClaimFieldMin || len(data) > prefix+params.FrameTxClaimFieldMax {
-			return vm.ErrExecutionReverted
-		}
-		if err := st.requireAccountKey(fc, target, keyed, budget); err != nil {
-			return err
-		}
-		verifier, key := common.Address(data[1:prefix]), data[prefix:]
-		if !fc.ProvesKey(verifier, key) {
-			return vm.ErrExecutionReverted
-		}
-		if !keyed {
-			if err := st.writeDefaultDelegation(target, params.DefaultAccountAddress, false, budget); err != nil {
-				return err
-			}
-		}
-		var words [3 * common.HashLength]byte
-		copy(words[:], verifier[:])
-		words[common.AddressLength] = byte(len(key))
-		copy(words[prefix:], key)
-		for pos := 0; pos < prefix+len(key); pos += common.HashLength {
-			if err := st.evm.StoreFrameSlot(target, defaultKeySlot(pos/common.HashLength), common.Hash(words[pos:pos+common.HashLength]), budget); err != nil {
-				return err
-			}
-		}
 	case params.FrameTxVouchSelector:
 		if len(data) != params.FrameTxVouchDataLength {
 			return vm.ErrExecutionReverted
-		}
-		if err := st.requireAccountKey(fc, target, keyed, budget); err != nil {
-			return err
 		}
 		if !budget.ChargeExecutionOnly(params.VouchGas) {
 			return vm.ErrOutOfGas

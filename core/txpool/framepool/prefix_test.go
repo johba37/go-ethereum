@@ -42,11 +42,11 @@ func TestClassifyPrefixShapes(t *testing.T) {
 		frames []types.Frame
 		want   Prefix
 	}{
-		{[]types.Frame{self}, Prefix{ExpiryFrame: -1}},
-		{[]types.Frame{explicit, op, {Mode: types.ModeDefault}}, Prefix{ExpiryFrame: -1}},
-		{[]types.Frame{expiry, self}, Prefix{ExpiryFrame: 0, ExpiryDeadline: 123, End: 1}},
-		{[]types.Frame{proof, self}, Prefix{ProofFrames: 1, ExpiryFrame: -1, End: 1}},
-		{[]types.Frame{proof, otherProof, expiry, explicit, op}, Prefix{ProofFrames: 2, ExpiryFrame: 2, ExpiryDeadline: 123, End: 3}},
+		{[]types.Frame{self}, Prefix{DeployFrame: -1, ExpiryFrame: -1}},
+		{[]types.Frame{explicit, op, {Mode: types.ModeDefault}}, Prefix{DeployFrame: -1, ExpiryFrame: -1}},
+		{[]types.Frame{expiry, self}, Prefix{DeployFrame: -1, ExpiryFrame: 0, ExpiryDeadline: 123, End: 1}},
+		{[]types.Frame{proof, self}, Prefix{DeployFrame: -1, ProofFrames: 1, ExpiryFrame: -1, End: 1}},
+		{[]types.Frame{proof, otherProof, expiry, explicit, op}, Prefix{DeployFrame: -1, ProofFrames: 2, ExpiryFrame: 2, ExpiryDeadline: 123, End: 3}},
 	} {
 		if got, err := ClassifyPrefix(tc.frames, sender); err != nil || got != tc.want {
 			t.Errorf("prefix = %+v, %v; want %+v", got, err, tc.want)

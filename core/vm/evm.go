@@ -331,7 +331,9 @@ func (evm *EVM) Call(caller common.Address, addr common.Address, input []byte, g
 	} else {
 		// Initialise a new contract and set the code that is to be used by the EVM.
 		code := evm.resolveCode(addr)
-		if len(code) == 0 {
+		if evm.isKeyed(addr) {
+			ret, err = evm.DefaultAccountCall(addr, input, &gas, evm.readOnly)
+		} else if len(code) == 0 {
 			ret, err = nil, nil // gas is unchanged
 		} else {
 			// The contract is a scoped environment for this execution context only.
@@ -474,6 +476,8 @@ func (evm *EVM) StaticCall(caller common.Address, addr common.Address, input []b
 
 	if p, isPrecompile := evm.precompile(addr); isPrecompile {
 		ret, gas, err = RunPrecompiledContract(evm.StateDB, p, addr, input, gas, evm.Config.Tracer, evm.chainRules, evm.precompileCache)
+	} else if evm.isKeyed(addr) {
+		ret, err = evm.DefaultAccountCall(addr, input, &gas, true)
 	} else {
 		contract := NewContract(caller, addr, new(uint256.Int), gas, evm.jumpDests)
 		contract.SetCallCode(evm.resolveCodeHash(addr), evm.resolveCode(addr))

@@ -28,6 +28,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -36,6 +37,18 @@ var ErrTraceViolation = errors.New("frame validation trace violation")
 
 // frameParamGasUsed is the FRAMEPARAM selector of a frame's execution gas usage.
 const frameParamGasUsed = 0x0a
+
+// KeystoreCode is the canonical code of EIP-8571, still to be fixed. The tests set it.
+var KeystoreCode []byte
+
+// RefuseHalts is our proposal, not in the EIP: refuse every call that halts exceptionally in the VERIFY or the
+// deploy frame, also if its caller handles the failure.
+var RefuseHalts bool
+
+var (
+	selAddSigner = crypto.Keccak256([]byte("addSigner(bytes32,bytes12,address)"))[:4]
+	selAuthTx    = crypto.Keccak256([]byte("authenticateTransaction(address,bytes)"))[:4]
+)
 
 // simulate is the common pool execution path for admission and revalidation.
 func (p *FramePool) simulate(head *types.Header, statedb *state.StateDB, tx *types.Transaction, prefix Prefix) error {
@@ -54,12 +67,20 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 	if prefix.ExpiryFrame >= 0 && !bytes.Equal(statedb.GetCode(params.FrameTxExpiryVerifier), params.FrameTxExpiryVerifierCode) {
 		return fmt.Errorf("%w: non-canonical expiry verifier", ErrTraceViolation)
 	}
+	if prefix.DeployFrame >= 0 {
+		if tx.Nonce() != 0 || statedb.GetCodeSize(msg.From) != 0 {
+			return fmt.Errorf("%w: deploy frame for an existing sender", ErrTraceViolation)
+		}
+		if !bytes.Equal(statedb.GetCode(params.DeterministicFactoryAddress), params.DeterministicFactoryCode) {
+			return fmt.Errorf("%w: non-canonical factory", ErrTraceViolation)
+		}
+	}
 	// Only head number/time and merge status affect fork selection. Other block
 	// reads are banned, but safe values let execution finish after a violation.
 	ctx := vm.BlockContext{
 		CanTransfer: core.CanTransfer, Transfer: core.Transfer,
 		GetHash:     func(uint64) common.Hash { return common.Hash{} },
-		Coinbase:    head.Coinbase,
+		Coinbase:    msg.From, // always warm, so no account is warm for being the beneficiary (EIPs#13025)
 		BlockNumber: new(big.Int).Set(head.Number), Time: head.Time,
 		Difficulty: new(big.Int), BaseFee: new(big.Int), BlobBaseFee: new(big.Int),
 		GasLimit: head.GasLimit, CostPerStateByte: params.CostPerStateByte,
@@ -75,14 +96,86 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 	}
 	var evm *vm.EVM
 	var violation error
+	forbid := func(format string, args ...any) {
+		if violation == nil {
+			violation = fmt.Errorf("%w: "+format, append([]any{ErrTraceViolation}, args...)...)
+		}
+	}
+	// open counts the calls that are running from the call to KEYSTORE inwards.
+	var open int
+	var initcodeCalled, deployHalted bool
 	hooks := &tracing.Hooks{
+		OnEnter: func(depth int, typ byte, from, to common.Address, input []byte, gas uint64, value *big.Int) {
+			current := evm.TxContext.FrameContext.CurrentFrame
+			if open > 0 {
+				open++
+				return
+			}
+			if to != vm.KeystoreAddress || (current != prefix.End && current != prefix.DeployFrame) {
+				return
+			}
+			open = 1
+			if len(KeystoreCode) == 0 || !bytes.Equal(statedb.GetCode(vm.KeystoreAddress), KeystoreCode) {
+				forbid("non-canonical Keystore")
+			}
+			if current == prefix.End {
+				return // Made by the default code. The opcode hook refuses such calls by other code.
+			}
+			initcodeCalled = true
+			adds := vm.OpCode(typ) == vm.CALL && value.Sign() == 0 && bytes.HasPrefix(input, selAddSigner)
+			asks := vm.OpCode(typ) == vm.STATICCALL && bytes.HasPrefix(input, append(bytes.Clone(selAuthTx), common.LeftPadBytes(msg.From[:], 32)...))
+			if !adds && !asks {
+				forbid("call to the Keystore")
+			}
+		},
+		OnExit: func(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
+			if err != nil && !errors.Is(err, vm.ErrExecutionReverted) {
+				if current := evm.TxContext.FrameContext.CurrentFrame; current == prefix.DeployFrame {
+					deployHalted = true
+				} else if current == prefix.End && (open > 0 || RefuseHalts) {
+					forbid("exceptional halt in the VERIFY frame")
+				}
+			}
+			if open > 0 {
+				open--
+			}
+		},
 		OnOpcode: func(pc uint64, raw byte, gas, cost uint64, scope tracing.OpContext, data []byte, depth int, opcodeErr error) {
 			// The only other code in the prefix is the canonical expiry
-			// verifier checked above. It alone may read TIMESTAMP.
-			if violation != nil || evm.TxContext.FrameContext.CurrentFrame != prefix.End {
+			// verifier and the canonical factory (depth 1 of the deploy
+			// frame), both checked above.
+			current := evm.TxContext.FrameContext.CurrentFrame
+			initcode := current == prefix.DeployFrame && depth > 1
+			if violation != nil || (current != prefix.End && !initcode) {
 				return
 			}
 			op := vm.OpCode(raw)
+			// Code outside of a call to the Keystore runs as the sender.
+			own, stack := open == 0, scope.StackData()
+			target := func() common.Address {
+				if len(stack) < 2 {
+					return common.Address{}
+				}
+				return common.Address(stack[len(stack)-2].Bytes20())
+			}
+			switch {
+			case initcode && own && (op == vm.SSTORE || op == vm.SETSELFDELEGATE),
+				initcode && own && (op == vm.CALL || op == vm.STATICCALL) && target() == vm.KeystoreAddress, // see OnEnter
+				initcode && !own && op == vm.SSTORE && scope.Address() == vm.KeystoreAddress:
+				return
+			case !own && op == vm.SLOAD && scope.Address() != vm.KeystoreAddress:
+				forbid("storage outside of the sender")
+			case !own && op == vm.STATICCALL && target() != vm.KeystoreAddress:
+				if code := statedb.GetCode(target()); len(code) != 0 && !evm.IsPrecompile(target()) {
+					if _, delegated := types.ParseDelegation(code); !delegated {
+						return
+					}
+				}
+			case initcode && own && op == vm.GAS:
+				if code := scope.ContractCode(); pc+1 < uint64(len(code)) && vm.OpCode(code[pc+1]) == vm.CALL {
+					return // The CALL itself is checked next.
+				}
+			}
 			switch op {
 			case vm.GASPRICE, vm.BLOCKHASH, vm.COINBASE, vm.TIMESTAMP, vm.NUMBER, vm.PREVRANDAO, vm.GASLIMIT, vm.BASEFEE, vm.BLOBBASEFEE, vm.SLOTNUM,
 				vm.BALANCE, vm.SELFBALANCE, vm.EXTCODESIZE, vm.EXTCODECOPY, vm.EXTCODEHASH, vm.CALL, vm.CALLCODE, vm.DELEGATECALL,
@@ -108,6 +201,9 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 	}
 	evm = vm.NewEVM(ctx, statedb, config, vm.Config{Tracer: hooks})
 	err = core.ApplyFramePrefix(evm, msg, prefix.End)
+	if (initcodeCalled || RefuseHalts) && deployHalted {
+		forbid("exceptional halt in the deploy frame")
+	}
 	if violation != nil {
 		return violation
 	}

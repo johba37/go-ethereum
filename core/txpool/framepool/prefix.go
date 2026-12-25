@@ -24,6 +24,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -44,6 +45,7 @@ type Prefix struct {
 	ProofFrames    int
 	ExpiryFrame    int
 	ExpiryDeadline uint64
+	DeployFrame    int // -1 if absent (EIPs#13028)
 	End            int
 	ExecutionGas   uint64
 	StateGas       uint64
@@ -56,7 +58,7 @@ func (p Prefix) expired(timestamp uint64) bool {
 // ClassifyPrefix recognizes protocol proofs, optional expiry and exactly one
 // self-paying VERIFY. It does not read state or verify the proofs.
 func ClassifyPrefix(frames []types.Frame, sender common.Address) (Prefix, error) {
-	prefix := Prefix{ExpiryFrame: -1}
+	prefix := Prefix{ExpiryFrame: -1, DeployFrame: -1}
 	invalid := func(reason string) (Prefix, error) {
 		return Prefix{}, fmt.Errorf("%w: %s", ErrInvalidPrefix, reason)
 	}
@@ -75,6 +77,13 @@ func ClassifyPrefix(frames []types.Frame, sender common.Address) (Prefix, error)
 		}
 		prefix.ExpiryFrame = i
 		prefix.ExpiryDeadline = binary.BigEndian.Uint64(frames[i].Data)
+		i++
+	}
+	if i < len(frames) && frames[i].Mode == types.ModeDefault {
+		if !isDeployFrame(&frames[i], sender) {
+			return invalid("expected a deploy frame that creates the sender")
+		}
+		prefix.DeployFrame = i
 		i++
 	}
 	if i == len(frames) {
@@ -99,4 +108,13 @@ func ClassifyPrefix(frames []types.Frame, sender common.Address) (Prefix, error)
 		}
 	}
 	return prefix, nil
+}
+
+// isDeployFrame reports whether the frame creates sender through the factory of EIP-7997.
+func isDeployFrame(frame *types.Frame, sender common.Address) bool {
+	if frame.Flags != 0 || frame.ResolvedTarget(sender) != params.DeterministicFactoryAddress || len(frame.Data) < common.HashLength {
+		return false
+	}
+	salt, initcode := common.Hash(frame.Data[:common.HashLength]), frame.Data[common.HashLength:]
+	return crypto.CreateAddress2(params.DeterministicFactoryAddress, salt, crypto.Keccak256(initcode)) == sender
 }

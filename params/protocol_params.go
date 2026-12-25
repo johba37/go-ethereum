@@ -43,8 +43,8 @@ const (
 
 	FrameTxSetDelegateSelector   byte = 0x00
 	FrameTxSetDelegateDataLength      = 1 + common.AddressLength
-	FrameTxSetKeySelector        byte = 0x01
-	FrameTxVouchSelector         byte = 0x02
+	FrameTxVouchSelector         byte = 0x01 // EIPs#13025 head c3455b40
+	FrameTxSetKeySelector        byte = 0x02 // removed by EIPs#13025, kept only so that existing tests compile
 	FrameTxVouchDataLength            = 1 + 2*common.HashLength
 
 	// Gas the protocol verifiers of EIP-8141 charge a PROOF frame on every

@@ -87,3 +87,9 @@ func newPureInstructionSet(base *JumpTable) *JumpTable {
 	jt[STATICCALL] = &staticCall
 	return jt
 }
+
+// IsPrecompile reports whether addr is an active precompile.
+func (evm *EVM) IsPrecompile(addr common.Address) bool {
+	_, active := evm.precompiles[addr]
+	return active
+}
