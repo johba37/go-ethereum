@@ -45,6 +45,19 @@ var KeystoreCode []byte
 // deploy frame, also if its caller handles the failure.
 var RefuseHalts bool
 
+// AdmitByCondition is our proposal, not in the EIP. In the sender's VERIFY frame it admits two things that the EIP
+// admits for named code only, on the conditions that the EIP gives as its reasons for that code:
+//
+//   - a DELEGATECALL to an existing, non-delegated contract. The EIP admits such a contract as the delegate of the
+//     sender: its code cannot change. Called by DELEGATECALL it runs as the sender, on the sender's storage, and
+//     under every rule of the frame.
+//   - a STATICCALL of authenticateTransaction(tx.sender, auth) to the Keystore. EIPs#13025 admits this call from the
+//     default code: it reads rows that only the sender writes, and the rules of that call apply to it unchanged.
+//
+// A frame that uses either may contain no call that halts exceptionally, also if its caller handles the failure:
+// such a call tells how much gas an access cost, and so who proposes the block.
+var AdmitByCondition bool
+
 var (
 	selAddSigner = crypto.Keccak256([]byte("addSigner(bytes32,bytes12,address)"))[:4]
 	selAuthTx    = crypto.Keccak256([]byte("authenticateTransaction(address,bytes)"))[:4]
@@ -104,6 +117,19 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 	// open counts the calls that are running from the call to KEYSTORE inwards.
 	var open int
 	var initcodeCalled, deployHalted bool
+	// AdmitByCondition: asked is set between the sender's STATICCALL to the Keystore and the entry of that call.
+	// entered says that the VERIFY frame used shared code or asked the Keystore, verifyHalted that a call in it halted.
+	var asked, entered, verifyHalted bool
+	asksSender := append(bytes.Clone(selAuthTx), common.LeftPadBytes(msg.From[:], 32)...)
+	// immutable reports whether addr holds code that cannot change: a contract that exists and is not delegated.
+	immutable := func(addr common.Address) bool {
+		code := statedb.GetCode(addr)
+		if len(code) == 0 || evm.IsPrecompile(addr) {
+			return false
+		}
+		_, delegated := types.ParseDelegation(code)
+		return !delegated
+	}
 	hooks := &tracing.Hooks{
 		OnEnter: func(depth int, typ byte, from, to common.Address, input []byte, gas uint64, value *big.Int) {
 			current := evm.TxContext.FrameContext.CurrentFrame
@@ -111,7 +137,8 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 				open++
 				return
 			}
-			if to != vm.KeystoreAddress || (current != prefix.End && current != prefix.DeployFrame) {
+			// Code of the Keystore that runs by DELEGATECALL runs as its caller, like any other shared code.
+			if to != vm.KeystoreAddress || vm.OpCode(typ) == vm.DELEGATECALL || vm.OpCode(typ) == vm.CALLCODE || (current != prefix.End && current != prefix.DeployFrame) {
 				return
 			}
 			open = 1
@@ -119,7 +146,12 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 				forbid("non-canonical Keystore")
 			}
 			if current == prefix.End {
-				return // Made by the default code. The opcode hook refuses such calls by other code.
+				// Made by the default code, or by the sender's code if the opcode hook let it pass.
+				if asked && (vm.OpCode(typ) != vm.STATICCALL || !bytes.HasPrefix(input, asksSender)) {
+					forbid("call to the Keystore")
+				}
+				asked = false
+				return
 			}
 			initcodeCalled = true
 			adds := vm.OpCode(typ) == vm.CALL && value.Sign() == 0 && bytes.HasPrefix(input, selAddSigner)
@@ -134,6 +166,8 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 					deployHalted = true
 				} else if current == prefix.End && (open > 0 || RefuseHalts) {
 					forbid("exceptional halt in the VERIFY frame")
+				} else if current == prefix.End {
+					verifyHalted = true
 				}
 			}
 			if open > 0 {
@@ -152,6 +186,12 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 			op := vm.OpCode(raw)
 			// Code outside of a call to the Keystore runs as the sender.
 			own, stack := open == 0, scope.StackData()
+			asked = false
+			byCondition := AdmitByCondition && own && current == prefix.End
+			if byCondition && scope.Address() != msg.From {
+				forbid("code that does not run as the sender")
+				return
+			}
 			target := func() common.Address {
 				if len(stack) < 2 {
 					return common.Address{}
@@ -174,6 +214,18 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 			case initcode && own && op == vm.GAS:
 				if code := scope.ContractCode(); pc+1 < uint64(len(code)) && vm.OpCode(code[pc+1]) == vm.CALL {
 					return // The CALL itself is checked next.
+				}
+			case byCondition && op == vm.DELEGATECALL:
+				if immutable(target()) {
+					entered = true
+					return
+				}
+			case byCondition && op == vm.STATICCALL && target() == vm.KeystoreAddress:
+				asked, entered = true, true
+				return // OnEnter checks what is asked.
+			case byCondition && op == vm.GAS:
+				if code := scope.ContractCode(); pc+1 < uint64(len(code)) && vm.OpCode(code[pc+1]) == vm.DELEGATECALL {
+					return // The DELEGATECALL itself is checked next.
 				}
 			}
 			switch op {
@@ -203,6 +255,9 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 	err = core.ApplyFramePrefix(evm, msg, prefix.End)
 	if (initcodeCalled || RefuseHalts) && deployHalted {
 		forbid("exceptional halt in the deploy frame")
+	}
+	if entered && verifyHalted {
+		forbid("exceptional halt in a VERIFY frame that enters shared code or asks the Keystore")
 	}
 	if violation != nil {
 		return violation
