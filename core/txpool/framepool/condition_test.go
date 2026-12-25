@@ -37,12 +37,13 @@ var (
 	reader        = common.HexToAddress("0x5c07") // returns a word of its own storage
 	wordA         = common.HexToAddress("0x5c0a") // returns the word 0xa
 	wordB         = common.HexToAddress("0x5c0b") // returns the word 0xb
+	gasProbe      = common.HexToAddress("0x5c0c") // tells whether wordA was warm, see gasProbeCode
 	stranger      = common.HexToAddress("0x57a9") // another account, which can write its own rows in the Keystore
 	libs          = []common.Address{common.HexToAddress("0x5c10"), common.HexToAddress("0x5c11")}
 )
 
 func init() {
-	for _, a := range append([]common.Address{approver, relay, sessionWallet, defaultModel}, libs...) {
+	for _, a := range append([]common.Address{approver, relay, sessionWallet, defaultModel, wordA}, libs...) {
 		blockEnvs = append(blockEnvs, blockEnv{name: "author is " + a.Hex(), author: a})
 	}
 	// All that others can do to what the two conditions let a VERIFY frame use.
@@ -93,6 +94,18 @@ func defaultAccountModel() []byte {
 	return approveCode(wideContinueIf(p), selfPay)
 }
 
+// gasProbeCode is shared code that returns whether wordA was warm when it ran. Entered with gasProbeLimit it knows
+// what gas it has: it enters wordA, which costs 2,500 more if cold, and then calls blake2f for one gas per round,
+// which only fits if wordA was warm. No opcode that the rules forbid is needed, only a call that runs out of gas.
+func gasProbeCode() []byte {
+	p := program.New().DelegateCall(nil, wordA, 0, 0, 0, 0).Op(vm.POP)
+	p.Push(gasProbeRounds).Push(224).Op(vm.SHL).Push(0).Op(vm.MSTORE) // rounds, the first four bytes of the input
+	p.StaticCall(nil, 9, 0, 213, 0, 64)
+	return p.Push(0).Op(vm.MSTORE).Push(32).Push(0).Op(vm.RETURN).Bytes()
+}
+
+const gasProbeLimit, gasProbeRounds = 12_000, 10_100
+
 func setCode(s *state.StateDB, addr common.Address, code []byte) {
 	s.SetCode(addr, code, tracing.CodeChangeUnspecified)
 }
@@ -102,6 +115,7 @@ func conditionContracts(s *state.StateDB) {
 	setCode(s, approver, approveCode(program.New(), selfPay))
 	setCode(s, wordA, returnsWord(0xa))
 	setCode(s, wordB, returnsWord(0xb))
+	setCode(s, gasProbe, gasProbeCode())
 	setCode(s, reader, program.New().Push(0).Op(vm.SLOAD).Push(0).Op(vm.MSTORE).Push(32).Push(0).Op(vm.RETURN).Bytes())
 	setCode(s, redelegable, types.AddressToEIP7702Delegation(wordA))
 	setCode(s, sessionWallet, common.FromHex(hexSessionWallet))
@@ -409,6 +423,33 @@ func TestConditionBeneficiaryObservable(t *testing.T) {
 	t.Fatal("no limit found")
 }
 
+// The same in a deploy frame before the VERIFY frame: the initcode handles a call that runs out of gas unless the
+// factory is the fee recipient, and deploys only then a proxy, which enters shared code without any halt. This is
+// why the rule on halts covers the deploy frame too.
+func TestConditionDeployHaltObservable(t *testing.T) {
+	fails := program.New().StaticCall(uint256.NewInt(1_000_000), 8, 0, 0, 0, 0).Op(vm.ISZERO)
+	initcode := continueIf(fails).ReturnData(minimalProxy(wallet)).Bytes()
+	for limit := uint64(46_000); limit <= 85_000; limit += 500 {
+		sender, tx := contractTx(t, initcode, limit)
+		_, chain, _ := deployPool(t, sender, nil)
+		_, cold := execute(t, chain, tx, blockEnv{})
+		_, warm := execute(t, chain, tx, blockEnv{author: factoryAddr})
+		if cold != nil || warm == nil {
+			continue
+		}
+		conditionOn(t)
+		pool, _, _ := deployPool(t, sender, nil)
+		defer pool.Close()
+		err := pool.Add([]*types.Transaction{tx}, true)[0]
+		if err == nil || !strings.Contains(err.Error(), "exceptional halt") {
+			t.Fatalf("got %v, want a refusal for the halt", err)
+		}
+		t.Logf("deploy limit %d: valid in a block, invalid in the block of the proposer whose fee recipient is the factory; refused: %v", limit, err)
+		return
+	}
+	t.Fatal("no limit found")
+}
+
 // conditionObservations leave one word on the stack. Those after the first conditionAllowed depend on something
 // that the sender does not control, or on what the two conditions exclude.
 var conditionObservations = []struct {
@@ -438,6 +479,9 @@ var conditionObservations = []struct {
 	{"gas left", func(p *program.Program, r *rand.Rand, _ []common.Address) {
 		p.StaticCall(uint256.NewInt(uint64(r.Intn(200))), 2, 0, 32, 32, 32)
 	}},
+	{"cost of an access", func(p *program.Program, r *rand.Rand, _ []common.Address) {
+		p.DelegateCall(uint256.NewInt(gasProbeLimit), gasProbe, 0, 0, 32, 32)
+	}},
 
 	{"block", func(p *program.Program, r *rand.Rand, _ []common.Address) {
 		p.Op([]vm.OpCode{vm.TIMESTAMP, vm.NUMBER, vm.COINBASE, vm.PREVRANDAO, vm.BASEFEE, vm.GASLIMIT, vm.GAS, vm.SELFBALANCE}[r.Intn(8)])
@@ -452,7 +496,7 @@ var conditionObservations = []struct {
 	{"storage of others", func(p *program.Program, r *rand.Rand, _ []common.Address) { p.StaticCall(nil, reader, 0, 0, 32, 32) }},
 }
 
-const conditionAllowed = 7
+const conditionAllowed = 8
 
 // emitAsk asks the Keystore whether the key oddID of the account signed, and leaves the id that it answers at 32.
 func emitAsk(p *program.Program, about *common.Address) {
@@ -489,7 +533,7 @@ func randomObserver(p *program.Program, r *rand.Rand, lower []common.Address) ma
 // Random wallets with random shared code fold all that they observe into one word and approve if it is odd. If the
 // pool admits the transaction, it must be valid in every block, whoever proposes it and whatever others did.
 func TestConditionRandomWallets(t *testing.T) {
-	var admitted, byEIP, refused, leaky int
+	var admitted, byEIP, refused, leaky, forHalt, leakyForHalt int
 	refusedWith, leakyWith := map[string]int{}, map[string]int{}
 	for seed := range int64(3000) {
 		r := rand.New(rand.NewSource(seed))
@@ -547,6 +591,13 @@ func TestConditionRandomWallets(t *testing.T) {
 			if differs {
 				leaky++
 			}
+			// The rule on halts is checked last: it is the reason only if nothing else is.
+			if strings.Contains(err.Error(), "exceptional halt in a prefix") {
+				forHalt++
+				if differs {
+					leakyForHalt++
+				}
+			}
 			for tag := range all {
 				refusedWith[tag]++
 				if differs {
@@ -556,10 +607,11 @@ func TestConditionRandomWallets(t *testing.T) {
 		}
 	}
 	t.Logf("%d admitted by the rules of the EIP, %d by condition; %d refused, of which %d are valid in some blocks only", byEIP, admitted, refused, leaky)
-	for _, tag := range []string{"block", "accounts of others", "storage of others", "code that can change", "row of another account", "gas left"} {
+	for _, tag := range []string{"block", "accounts of others", "storage of others", "code that can change", "row of another account", "gas left", "cost of an access"} {
 		t.Logf("  refused wallets that observe %q: %d, of which valid in some blocks only: %d", tag, refusedWith[tag], leakyWith[tag])
 	}
-	if admitted < 300 || admitted <= byEIP || leaky < 100 || leakyWith["code that can change"] == 0 || leakyWith["row of another account"] == 0 {
+	t.Logf("  refused for a handled halt and nothing else: %d, of which valid in some blocks only: %d", forHalt, leakyForHalt)
+	if admitted < 300 || admitted <= byEIP || leaky < 100 || leakyWith["code that can change"] == 0 || leakyWith["row of another account"] == 0 || leakyForHalt == 0 {
 		t.Error(fmt.Sprintf("the generator is too weak: %d admitted, %d leaky", admitted, leaky))
 	}
 }

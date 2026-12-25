@@ -54,8 +54,8 @@ var RefuseHalts bool
 //   - a STATICCALL of authenticateTransaction(tx.sender, auth) to the Keystore. EIPs#13025 admits this call from the
 //     default code: it reads rows that only the sender writes, and the rules of that call apply to it unchanged.
 //
-// A frame that uses either may contain no call that halts exceptionally, also if its caller handles the failure:
-// such a call tells how much gas an access cost, and so who proposes the block.
+// If the VERIFY frame uses either, no call in it and no call in a deploy frame before it may halt exceptionally, also
+// if its caller handles the failure: such a call tells how much gas an access cost, and so who proposes the block.
 var AdmitByCondition bool
 
 var (
@@ -256,8 +256,8 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 	if (initcodeCalled || RefuseHalts) && deployHalted {
 		forbid("exceptional halt in the deploy frame")
 	}
-	if entered && verifyHalted {
-		forbid("exceptional halt in a VERIFY frame that enters shared code or asks the Keystore")
+	if entered && (verifyHalted || deployHalted) {
+		forbid("exceptional halt in a prefix whose VERIFY frame enters shared code or asks the Keystore")
 	}
 	if violation != nil {
 		return violation
